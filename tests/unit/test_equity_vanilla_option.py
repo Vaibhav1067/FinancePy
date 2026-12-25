@@ -7,6 +7,11 @@ import numpy as np
 import pytest
 
 from financepy.utils.global_types import OptionTypes
+from financepy.models.black_scholes_mc import (
+    RNG_BLOCK_SIZE,
+    _block_seed,
+    _standard_normal_parallel,
+)
 from financepy.products.equity.equity_vanilla_option import EquityVanillaOption
 from financepy.market.curves.flat_discount_curve import FlatDiscountCurve
 from financepy.models.black_scholes import BlackScholes
@@ -159,6 +164,58 @@ def test_monte_carlo_variants_agree_with_analytic():
 ########################################################################################
 
 
+def _run_with_threads(num_threads, function, *args):
+    """Call a function with a given number of Numba threads."""
+
+    original = numba.get_num_threads()
+    try:
+        numba.set_num_threads(num_threads)
+        return function(*args)
+    finally:
+        numba.set_num_threads(original)
+
+
+@pytest.mark.parametrize("num_paths", [
+    2, RNG_BLOCK_SIZE - 1, RNG_BLOCK_SIZE, RNG_BLOCK_SIZE + 1, 5 * RNG_BLOCK_SIZE + 7])
+def test_parallel_normals_do_not_depend_on_threads(num_paths):
+    """The draws must be equal to the last bit for any number of threads, and a
+    longer run must start with the draws of a shorter one."""
+
+    max_threads = numba.get_num_threads()
+    expected = _run_with_threads(1, _standard_normal_parallel, num_paths, 4242)
+
+    assert expected.shape == (num_paths,)
+    assert np.isfinite(expected).all()
+
+    for num_threads in {min(2, max_threads), max_threads}:
+        for _ in range(3):
+            g = _run_with_threads(num_threads, _standard_normal_parallel, num_paths, 4242)
+            np.testing.assert_array_equal(g, expected)
+
+    longer = _standard_normal_parallel(num_paths + RNG_BLOCK_SIZE, 4242)
+    np.testing.assert_array_equal(longer[:num_paths], expected)
+
+
+def test_parallel_block_seeds_do_not_overlap():
+    """Blocks of one run never share a seed, and the runs of different seeds do
+    not share ranges of them. A few single matches are expected by chance, as
+    there are only 2**32 possible block seeds."""
+
+    num_seeds, num_blocks = 300, 1000
+
+    block_seeds = np.array([[_block_seed(seed, block) for block in range(num_blocks)]
+                            for seed in range(num_seeds)])
+
+    assert block_seeds.min() >= 0
+    assert block_seeds.max() < 2**32
+
+    for row in block_seeds:
+        assert np.unique(row).size == num_blocks
+
+    # The expected number of chance matches is 300000**2 / 2**33 = 10.5
+    assert block_seeds.size - np.unique(block_seeds).size < 30
+
+
 def test_monte_carlo_parallel_is_reproducible():
     """The parallel Monte Carlo must depend on the seed only. The worker threads
     used to draw from their own unseeded streams, so every call gave a new price."""
@@ -167,18 +224,18 @@ def test_monte_carlo_parallel_is_reproducible():
         mc_result = call_option.value_mc_numba_parallel(
             value_date, stock_price, discount_curve, dividend_curve,
             model, num_paths=50_000, seed=seed)
-        return mc_result.value
+        return mc_result.value, mc_result.std_err
 
     expected = price(4242)
-    assert [price(4242) for _ in range(5)] == pytest.approx([expected] * 5, rel=1e-12)
-    assert price(4243) != pytest.approx(expected, rel=1e-6)
+    assert expected[1] > 0.0
 
-    num_threads = numba.get_num_threads()
-    try:
-        numba.set_num_threads(1)
+    for _ in range(5):
         assert price(4242) == pytest.approx(expected, rel=1e-12)
-    finally:
-        numba.set_num_threads(num_threads)
+
+    # The payoffs are summed in one part per thread, so the last digits may differ
+    assert _run_with_threads(1, price, 4242) == pytest.approx(expected, rel=1e-12)
+
+    assert price(4243)[0] != pytest.approx(expected[0], rel=1e-6)
 
 
 ########################################################################################
