@@ -438,26 +438,48 @@ def value_mc_numba_noanti(
 ########################################################################################
 
 
+# Number of draws that share one seed in the parallel Monte Carlo
+RNG_BLOCK_SIZE = 4096
+
+
+@njit(cache=True)
+def _mix_32(x: int) -> int:
+    """Finalizer of MurmurHash3. It maps the 32 bit integers one to one."""
+
+    x = x & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    return x ^ (x >> 16)
+
+
+@njit(cache=True)
+def _block_seed(seed: int, block: int) -> int:
+    """Seed of one block of draws, mixed from the user's seed and the block index.
+
+    The blocks of one user seed all get different seeds, as every step is one to
+    one. Both inputs are mixed before they are added, so that two user seeds do
+    not share a range of block seeds. The constant keeps seed 1 in block 2 apart
+    from seed 2 in block 1."""
+
+    return _mix_32(_mix_32(seed + 0x9E3779B9) + _mix_32(block))
+
+
 @njit(cache=True, parallel=True)
 def _standard_normal_parallel(num_paths: int, seed: int) -> np.ndarray:
     """Standard normals drawn in parallel that depend on the seed only.
 
     Each Numba thread has its own random state and np.random.seed only seeds the
-    calling thread, so every block of draws is given its own seed."""
+    calling thread, so every block of draws is given its own seed. The draws are
+    identical for any number of threads."""
 
-    block_size = 4096
-    num_blocks = (num_paths + block_size - 1) // block_size
-
-    # A random offset keeps the blocks of nearby seeds from overlapping
-    np.random.seed(seed)
-    first_block_seed = np.random.randint(0, 2**31)
+    num_blocks = (num_paths + RNG_BLOCK_SIZE - 1) // RNG_BLOCK_SIZE
 
     g = np.empty(num_paths)
 
     for block in prange(num_blocks):
-        np.random.seed(first_block_seed + block)
-        start = block * block_size
-        for i in range(start, min(start + block_size, num_paths)):
+        np.random.seed(_block_seed(seed, block))
+        start = block * RNG_BLOCK_SIZE
+        for i in range(start, min(start + RNG_BLOCK_SIZE, num_paths)):
             g[i] = np.random.standard_normal()
 
     return g
@@ -480,6 +502,11 @@ def value_mc_numba_parallel(
     use_sobol: int,
 ) -> tuple[float, float]:
     """Black-Scholes Monte Carlo valuation using Numba parallelisation.
+
+    The random draws depend on the seed only and are identical for any number of
+    threads. The value and the standard error are sums that each thread computes
+    in part, so between thread counts they agree to floating point rounding and
+    not to the last bit.
 
     Returns
     -------
